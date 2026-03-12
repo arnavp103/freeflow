@@ -147,6 +147,14 @@ final class AppState: ObservableObject, @unchecked Sendable {
     private var audioDeviceListenerBlock: AudioObjectPropertyListenerBlock?
     private let pipelineHistoryStore = PipelineHistoryStore()
 
+    /// Deep copy of a single pasteboard item's data across all its types.
+    private struct ClipboardItemData {
+        let types: [NSPasteboard.PasteboardType]
+        let dataByType: [NSPasteboard.PasteboardType: Data]
+    }
+    /// Stashed clipboard contents saved before recording, restored after paste.
+    private var stashedClipboard: [ClipboardItemData]?
+
     init() {
         let hasCompletedSetup = UserDefaults.standard.bool(forKey: "hasCompletedSetup")
         let apiKey = Self.loadStoredAPIKey(account: apiKeyStorageKey)
@@ -471,6 +479,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
     private func beginRecording() {
         os_log(.info, log: recordingLog, "beginRecording() entered")
+        stashClipboard()
         errorMessage = nil
 
         isRecording = true
@@ -606,6 +615,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
             errorMessage = "No audio recorded"
             isRecording = false
             statusText = "Error"
+            restoreClipboard()
             return
         }
         let savedAudioFileName = Self.saveAudioFile(from: fileURL)
@@ -694,6 +704,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
                     if trimmedFinalTranscript.isEmpty {
                         self.statusText = "Nothing to transcribe"
                         self.overlayManager.dismiss()
+                        self.restoreClipboard()
                     } else {
                         self.statusText = "Copied to clipboard!"
                         self.overlayManager.showDone()
@@ -706,6 +717,9 @@ final class AppState: ObservableObject, @unchecked Sendable {
 
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                             self.pasteAtCursor()
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                                self.restoreClipboard()
+                            }
                         }
                     }
 
@@ -750,6 +764,7 @@ final class AppState: ObservableObject, @unchecked Sendable {
                         processingStatus: "Error: \(error.localizedDescription)",
                         audioFileName: savedAudioFileName
                     )
+                    self.restoreClipboard()
                 }
             }
         }
@@ -978,5 +993,42 @@ final class AppState: ObservableObject, @unchecked Sendable {
         let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false)
         keyUp?.flags = .maskCommand
         keyUp?.post(tap: .cgSessionEventTap)
+    }
+
+    /// Save the current clipboard contents so they can be restored after pasting the transcript.
+    private func stashClipboard() {
+        guard let items = NSPasteboard.general.pasteboardItems else {
+            stashedClipboard = nil
+            return
+        }
+        stashedClipboard = items.compactMap { item in
+            let types = item.types
+            var dataByType: [NSPasteboard.PasteboardType: Data] = [:]
+            for type in types {
+                if let data = item.data(forType: type) {
+                    dataByType[type] = data
+                }
+            }
+            guard !dataByType.isEmpty else { return nil }
+            return ClipboardItemData(types: types, dataByType: dataByType)
+        }
+    }
+
+    /// Restore the previously stashed clipboard contents.
+    private func restoreClipboard() {
+        guard let stashed = stashedClipboard else { return }
+        stashedClipboard = nil
+        let pasteboard = NSPasteboard.general
+        pasteboard.clearContents()
+        let newItems: [NSPasteboardItem] = stashed.map { itemData in
+            let newItem = NSPasteboardItem()
+            for type in itemData.types {
+                if let data = itemData.dataByType[type] {
+                    newItem.setData(data, forType: type)
+                }
+            }
+            return newItem
+        }
+        pasteboard.writeObjects(newItems)
     }
 }
